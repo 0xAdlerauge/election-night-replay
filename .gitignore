@@ -35,3 +35,4 @@ logs/
 .idea/
 *.iml
 .env
+target/
