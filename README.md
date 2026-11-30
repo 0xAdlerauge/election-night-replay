@@ -1,65 +1,101 @@
-# Election Night Replay: Spain 2023 General Election
+# Election Night Replay: Spain 2023 Congress (23J)
 
 [![Java CI](https://github.com/0xAdlerauge/election-night-replay/actions/workflows/ci.yml/badge.svg)](https://github.com/0xAdlerauge/election-night-replay/actions/workflows/ci.yml)
 
-A Java project that reconstructs the night of the 23 July 2023 Spanish general election (Congress of Deputies) from the official Ministry of the Interior datasets. It parses the raw fixed-width files, allocates seats with an exact D'Hondt implementation, simulates how results arrived through the night, stores the snapshots in PostgreSQL and publishes an interactive replay as a static page.
+An analytical pipeline and interactive replay built around the **23 July 2023 Spanish general election (Congress of Deputies)**. It uses the official fixed-width `.DAT` datasets published by the Ministry of the Interior (`ISO-8859-1`), an exact LOREG D'Hondt seat allocator, PostgreSQL with Flyway migrations, and a static dashboard on GitHub Pages.
 
-Live demo: https://0xadlerauge.github.io/election-night-replay/
+**Live replay:** https://0xadlerauge.github.io/election-night-replay/
 
-## Overview
+> **Important:** the replay is a *simulation*. The public archives contain the final tallies, not timestamped live cuts. See [Modelling assumption](#modelling-assumption).
 
-The Ministry publishes municipal-level results as `.DAT` files (fixed-width, ISO-8859-1). This project turns them into a sequence of 19 snapshots, from roughly 5% to 100% of the census counted, and measures how the national seat projection changes as larger municipalities report.
+---
 
-The simulation orders municipalities from smallest to largest census. This reproduces the rural-first bias seen on real election nights, where small towns report before the big cities.
+## Architecture and pipeline
 
-## Tech stack
+1. **Fixed-width parser** (`enr.official.OfficialDatParser`)
+    - Reads the official `03`, `05`, `06`, `07` and `08` files (`ISO-8859-1`) for **8,131 municipalities** and **52 provinces**.
+    - Skips summary district `99` to avoid counting multi-district cities twice.
+    - Matches the `06` vote rows (which have no autonomous-community code) through the 5-digit INE code (`province + municipality`).
+2. **Exact D'Hondt allocator** (`enr.official.DhondtCalculator`)
+    - Applies the LOREG **3% threshold** on valid votes (candidacy votes plus blank votes) in each constituency.
+    - Compares quotients with cross-multiplied integers (`votesA * (seatsB + 1)` vs `votesB * (seatsA + 1)`), so there is no floating-point error. Ties are resolved by total votes.
+    - Verified against the official result in **52/52 provinces (350/350 seats)**.
+3. **Census-ordered simulator** (`enr.sim.ElectionNightSimulator`)
+    - Generates **19 progressive snapshots**, from about 5% to 100% of the census counted.
+    - Each snapshot has a deterministic `SHA-256` fingerprint, so a run can be reproduced and verified.
+4. **Idempotent PostgreSQL ingestor** (`enr.db.SnapshotIngestor`)
+    - Runs the Flyway migrations (`V1` schema, `V2` analytical views).
+    - Deduplicates snapshots with `ON CONFLICT (sha256) DO NOTHING` and loads each snapshot in its own transaction with batched inserts.
+5. **SQL analytics and static export** (`enr.db.AnalyticsReport`, `enr.db.ReplayJsonExporter`)
+    - `V2__analytics_views.sql` uses CTEs and window functions (`LAG()`, `ROW_NUMBER()`) for seat deltas, early-count bias, provincial swings and volatility by province.
+    - The result is exported to `docs/data/replay-2023.json`, which feeds the dashboard.
 
-- Java 17, Maven
-- PostgreSQL
-- Flyway (schema and view migrations)
-- Docker Compose (local database)
-- GitHub Actions (CI)
-- Static HTML/JS dashboard on GitHub Pages
-## How it works
+---
 
-**1. Parsing** (`enr.official.OfficialDatParser`)
-Reads the `03`, `05`, `06`, `07` and `08` files for 8,131 municipalities and 52 provinces. It skips summary district `99` to avoid counting multi-district cities twice, and matches the `06` vote rows (which have no autonomous community code) through the 5-digit INE code (province + municipality).
+## Modelling assumption
 
-**2. Seat allocation** (`enr.official.DhondtCalculator`)
-Implements the D'Hondt method as defined in the LOREG, including the 3% threshold on valid votes (candidacy votes plus blank votes) in each constituency. Quotients are compared by cross-multiplication on integers (`votesA * (seatsB + 1)` against `votesB * (seatsA + 1)`), so there is no floating-point error. Ties are resolved by total votes. The output matches the official result in all 52 provinces (350 of 350 seats).
+The snapshots are **not** real election-night cuts. The simulator orders municipalities from the smallest to the largest census, which **assumes** that small municipalities report before large urban centres. This ordering has **not** been validated against the actual reporting order of the night. Every "rural-to-urban" result below depends on that assumption.
 
-**3. Simulation** (`enr.sim.ElectionNightSimulator`)
-Generates the 19 snapshots described above. Each one gets a deterministic SHA-256 fingerprint, so a run can be reproduced and verified.
+---
 
-**4. Persistence** (`enr.db.SnapshotIngestor`)
-Applies the Flyway migrations (`V1` schema, `V2` analytical views) and loads each snapshot in its own transaction with batched inserts. The load is idempotent: duplicates are discarded with `ON CONFLICT (sha256) DO NOTHING`.
+## Findings (under the census-ordered model)
 
-**5. Analytics and export** (`enr.db.AnalyticsReport`, `enr.db.ReplayJsonExporter`)
-`V2__analytics_views.sql` uses CTEs and window functions (`LAG()`, `ROW_NUMBER()`) to compute seat deltas, early-count bias, provincial swings and volatility by province. The result is exported to `docs/data/replay-2023.json`, which feeds the dashboard.
+- **Closing count.** Processing 100% of the municipal files gives **PP 136 / PSOE 122**. The municipal-level files do not include the overseas (CERA) vote, and PP's 137th seat in Madrid was only settled after that vote was counted. Please check the CERA point against the official sources before relying on it.
+- **Rural-to-urban shift.** Turnout starts at **75.46%** among the smallest municipalities (about 5% of the census) and ends at **70.41%** once the large cities are included. **SUMAR** gains **+4.48 percentage points** and **+12 seats** (19 → 31). **PP** loses **1.69 points** of vote share but gains **+4 seats** (132 → 136).
+- **Late swings.** Barcelona, Madrid and Las Palmas account for the most seat changes. In the final stretch, Madrid and Barcelona move two seats from **VOX** to **SUMAR** and **PP**.
+- **Single-municipality provinces.** Ceuta and Melilla only enter the national count once the cumulative census passes roughly 55-60%.
 
-## Results
+These are descriptive results from a simulation, not a forecast and not an official figure.
 
-- **Election night vs. final count.** With 100% of the municipal files counted, the simulation closes at PP 136 and PSOE 122, in line with the figures on election night. PP's 137th seat in Madrid was decided five days later, once the overseas vote (CERA) was counted.
-- **Rural-to-urban shift.** Turnout starts at 75.46% in the smallest municipalities (about 5% of the census) and ends at 70.41% once the large cities report. Over that range SUMAR gains 4.48 points of vote share and 12 seats (19 to 31). PP loses 1.69 points but gains 4 seats (132 to 136).
-- **Late swings.** Barcelona, Madrid and Las Palmas account for the most seat changes. In the final stretch, Madrid and Barcelona move two seats from VOX to SUMAR and PP.
-- **Ceuta and Melilla.** Each is a single-municipality province, so they only enter the national count once cumulative census passes about 55-60%.
-## Running it locally
+---
 
-Requirements: Java 17+, Maven 3.9+, Docker and Docker Compose.
+## Quickstart
+
+**Prerequisites:** Java 17+, Maven 3.9+, Docker and Docker Compose.
+
+**1. Start PostgreSQL**
 
 ```bash
 cp .env.example .env
 docker compose up -d
+```
+
+**2. Run the unit tests**
+
+```bash
 mvn test
 ```
 
-The official data is not included in the repository. Download the Congress archive (July 2023, by municipality) from the Ministry's portal and extract it into `data/official-2023/municipios/`, which is gitignored. Then run these classes in order, from your IDE or with `exec:java`:
+**3. Download the official 2023 data** (not included in the repository)
 
-1. `enr.official.DhondtCalculator`: checks the allocation against the official result (52 provinces, 350 seats).
-2. `enr.db.SnapshotIngestor`: runs the migrations and loads the 19 snapshots.
-3. `enr.db.AnalyticsReport`: applies the `V2` views and prints the analytics.
-4. `enr.db.ReplayJsonExporter`: writes `docs/data/replay-2023.json`.
-## Data source
+- Portal: Ministry of the Interior, Infoelectoral download area: https://infoelectoral.interior.gob.es/es/elecciones-celebradas/area-de-descargas/
+- Choose the July 2023 Congress archive with data by municipality and download the `.zip`.
+- Extract the `.DAT` files into `data/official-2023/municipios/` (this folder is gitignored).
 
-Live scraping of the Ministry's results endpoints was blocked with HTTP 403 responses for automated clients. For that reason the project works from the official downloadable `.DAT` archives, which also makes every run reproducible offline.
- 
+**4. Run the pipeline** from your IDE (or with `mvn exec:java -Dexec.mainClass=<class>` if configured), in this order:
+
+1. `enr.official.DhondtCalculator` checks the allocation (52 provinces, 350 seats).
+2. `enr.db.SnapshotIngestor` migrates the database and loads the 19 snapshots.
+3. `enr.db.AnalyticsReport` applies the `V2` views and prints the analytics.
+4. `enr.db.ReplayJsonExporter` writes `docs/data/replay-2023.json`.
+
+---
+
+## Data source and scraping note
+
+The Ministry's live results endpoints returned HTTP 403 challenges to automated clients. This project does **not** try to bypass them. It works only from the official downloadable archives, which also makes every run reproducible offline.
+
+---
+
+## Limitations
+
+- The replay is synthetic (see [Modelling assumption](#modelling-assumption)); no live capture was performed.
+- The pipeline is run class by class, not with a single command.
+- Only the Congress of Deputies is covered, and only the municipal-level files.
+
+---
+
+## License and data attribution
+
+- **Source code:** MIT License (see `LICENSE`).
+- **Electoral data:** official public-sector information from the *Ministerio del Interior* (Government of Spain), Infoelectoral. Reuse is subject to the terms published by the Ministry on its portal (see also Spanish Law 37/2007 on the reuse of public-sector information). The source is attributed and the official figures are not altered. The raw data files are not redistributed in this repository.
